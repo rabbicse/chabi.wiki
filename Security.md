@@ -1,0 +1,760 @@
+<!-- Generated from docs/security.md at rabbicse/chabi@d01d997. Edit the file in the repository, not this page. -->
+
+# Security model
+
+What Chabi protects, how, and where its limits are. To report a vulnerability, see
+[SECURITY.md](Security-Policy).
+
+> Chabi has not been independently audited. This document describes the design and
+> what the test suite checks; it is not a certification.
+
+- [Security by design](#security-by-design) · [What is stored](#what-is-stored-and-how)
+  · [Tokens](#tokens) · [OAuth](#oauth-20-authorization-code-flow) ·
+  [Request handling](#request-handling) · [Known trade-offs](#known-trade-offs)
+- [Building a secure browser app](#building-a-secure-browser-app) (XSS, CSRF, token
+  storage, CSP) · [Verifying a release](#verifying-a-release) ·
+  [Hardening checklist](#hardening-checklist)
+
+## Security by design
+
+Most breaches of authentication systems are not broken cryptography. They are
+configuration mistakes, tokens in the wrong place, and features that were easy to
+misuse. Chabi's main defence is that many of those mistakes cannot be made with it:
+
+| Design decision | The attack it removes |
+|---|---|
+| **No pages, no cookies, no redirects.** Chabi is a JSON API; the browser never talks to it with ambient credentials. | CSRF against the identity server, session fixation, clickjacking of a login page, open redirects through it, XSS in a hosted login page. There is no login page to attack. |
+| **RS256, RS384 and RS512 only, verified before parsing, each key ID tied to one `alg`.** | `alg: none` and RS/HS algorithm-confusion forgeries; parser bugs reachable with unsigned input. |
+| **Asymmetric signing; services hold only public keys.** | A compromised API cannot mint tokens; there is no shared HMAC secret to leak. |
+| **Audience and `token_use` enforced**, and `guard` refuses to start without an audience. | Using a token issued to one app against another, and using an ID token as an access token. |
+| **Refresh tokens rotate and reuse revokes the session.** | A stolen refresh token works at most once, and its use is detected and audited. |
+| **Secrets stored as hashes only**; client secrets and tokens are 256-bit random. | A database dump yields no password, live token or client secret. |
+| **Signing keys can be encrypted at rest** (`CHABI_KEYS_ENCRYPTION_KEY`). | A leaked backup or volume snapshot cannot be used to forge tokens. |
+| **PKCE `S256` mandatory for every client; exact redirect URI match; no implicit flow.** | Authorization-code interception and injection; tokens in URLs and browser history. |
+| **Breached and common passwords refused**, locally. | Credential stuffing with the most common passwords; no password or hash prefix sent to a third party. |
+| **Uniform answers and equal work** for unknown users, wrong passwords and (with verification required) taken addresses. | Account enumeration by response, status or timing. |
+| **Optional second step: a TOTP or recovery code.** There is no session, token or authorization code until it succeeds, and no fallback to only a password. | Signing in with a stolen or reused password. Reusing a code that someone has seen, or making many guesses at once. |
+| **Rate limit and lockout on every sign-in path, and on password and MFA changes** (REST, GraphQL, gRPC and OAuth share them). | Brute force through whichever transport was forgotten. |
+| **Tenant ID in every query, token and management path**, attacked by the tests from each side. | Cross-tenant data access through IDs from another tenant. |
+| **Zero third-party dependencies in the core**, enforced in CI; SHA-pinned CI actions; signed, attested releases with an SBOM. | Most of the supply-chain surface of a typical auth server. |
+| **Fails closed.** Missing `exp`, unknown `kid`, short keys, weak config values: rejected at load or at startup. | Silent downgrades through misconfiguration. |
+
+What Chabi does **not** give you yet, so you can plan around it:
+
+- **No passwordless passkeys, and MFA is each user's choice.** Users can add
+  [security keys](#security-keys-webauthn) as a second factor (new, not independently
+  reviewed), but cannot sign in with a passkey alone. Tenants cannot require MFA yet
+  ([roadmap](Roadmap)). Authenticator app codes can be phished. See
+  [multi-factor authentication](#multi-factor-authentication).
+- **Bearer tokens.** Tokens are not bound to a client key (no DPoP or mTLS binding), so
+  a stolen access token works until it expires. Keep lifetimes short and keep tokens
+  out of browsers (see below).
+- **Offline verification means delayed revocation.** A revoked session's access token
+  verifies until it expires; use introspection where that matters.
+- **Each instance has its own rate limit** unless Redis shares it, and the root admin
+  key is a single shared secret. See [known trade-offs](#known-trade-offs).
+- **Safe defaults that need turning on**: email verification (and with it
+  registration privacy) and signing-key encryption are off by default so a first run
+  needs no mail server or extra secret. The [hardening checklist](#hardening-checklist)
+  lists them.
+- **One RSA key serves three algorithms.** [RFC 8725](https://www.rfc-editor.org/rfc/rfc8725#section-3.1)
+  says each key must be used with exactly one algorithm. Chabi enforces that for each
+  key ID, but the key IDs for RS256, RS384 and RS512 share one RSA key. The signature
+  covers the name of its hash, so a signature made for one does not verify as another
+  (this is tested). Sharing the key means changing the algorithm needs no new key files.
+- **Choosing another ID token algorithm departs from OpenID Connect**, which requires
+  RS256. With `CHABI_ID_TOKEN_ALG` set to RS384 or RS512, clients that accept only
+  RS256 cannot sign users in. Likewise, with access tokens on RS512 Chabi does not
+  claim to follow the JWT access token profile (RFC 9068).
+- **No independent audit yet.**
+
+## What is stored, and how
+
+| Secret | At rest | Notes |
+|---|---|---|
+| User passwords | PBKDF2-HMAC-SHA256, 600,000 iterations, 16-byte random salt | Self-describing format; hashes are upgraded on the next login when the work factor is raised. |
+| Refresh tokens | SHA-256 | 256 bits of randomness, so a fast hash is sufficient and lookups stay cheap. |
+| Email-verification and reset tokens | SHA-256 | Single use, expiring. |
+| Client secrets | SHA-256 | 256 random bits, shown once at creation or rotation. |
+| Authenticator app secrets | AES-256-GCM, with a key derived from `CHABI_MFA_KEY` | Each is tied to its user, tenant and MFA record, so it cannot be copied to another user. |
+| Recovery codes | HMAC-SHA256, with a key derived from `CHABI_MFA_KEY` | 80 random bits each, shown once and used once. |
+| `mfa_token`s | Not stored | Encrypted with AES-256-GCM. Tied to the application, user, password and MFA record, and lasts 5 minutes. |
+| `CHABI_MFA_KEY` | Not stored; read from the environment | Anyone with this key and the database can create every user's codes. Keep it apart from the database and its backups. |
+| OPAQUE records, if [OPAQUE sign-in](#opaque-sign-in-experimental) is on | The registration record the client uploaded | Not the password. Guessing passwords against it needs `CHABI_OPAQUE_KEY` too. |
+| OPAQUE sign-ins in progress | The value the proof must match, AES-256-GCM with a key derived from `CHABI_OPAQUE_KEY` | Tied to its sign-in, used once, and lasts 2 minutes. |
+| `CHABI_OPAQUE_KEY` | Not stored; read from the environment | With this key and the database, someone can guess the passwords of OPAQUE users offline. Keep it apart from the database and its backups. |
+| Provider client secrets, if [social sign-in](#sign-in-with-google-or-github) is on | AES-256-GCM, with a key derived from `CHABI_SOCIAL_KEY` | Tied to its tenant and provider. Write-only: never returned, audited or logged. |
+| Social sign-ins in progress | The state as a SHA-256 hash; the PKCE verifier, nonce and authorization request AES-256-GCM, with a key derived from `CHABI_SOCIAL_KEY` | Used once, and lasts 10 minutes. |
+| `CHABI_SOCIAL_KEY` | Not stored; read from the environment | With this key and the database, someone can read the providers' client secrets. Keep it apart from the database and its backups. |
+| Root admin key | Not stored; read from the environment | Compared by hash in constant time. |
+| Signing keys | PEM files, mode `0600`, in `CHABI_KEYS_DIR` | Encrypted with AES-256-GCM when `CHABI_KEYS_ENCRYPTION_KEY` is set (key derived with PBKDF2-HMAC-SHA256 and a per-file salt; the `kid` is bound to the ciphertext so files cannot be swapped). Otherwise plaintext, and Chabi warns at startup. |
+| Cached applications and tenants, if Redis is on | AES-256-GCM in Redis, with a key derived from `CHABI_REDIS_SECRET` | Each copy is tied to its Redis key and has its own expiry time, so it cannot be changed, forged, moved, or used after it expires. Includes the client secret's hash, never the secret. |
+| Client addresses for shared rate limits, if Redis is on | HMAC-SHA256 in Redis key names | Shared limits are not encrypted or protected from changes. |
+| Device tokens | SHA-256 | 256 random bits, shown once, when the device is first seen. |
+| Remembered-device trust | An HMAC-SHA256 stamp, with a key derived from `CHABI_MFA_KEY` | Binds the trust to the device, the user's password hash and their MFA record. |
+| Access tokens | Not stored | |
+
+With key encryption on, a copy of the key directory (a backup, a volume snapshot) is
+useless without the secret, which lives in your secrets manager instead of on disk.
+
+A copy of the database therefore yields no usable credential: no password, no live
+token, no client secret, and no MFA code without `CHABI_MFA_KEY`. It does yield personal data (emails, names, IP addresses in
+sessions and audit events), so it still needs protecting.
+
+### Password policy
+
+Following NIST SP 800-63B rather than composition rules ("one digit, one symbol"),
+which push people toward predictable patterns:
+
+- At least 8 characters (`CHABI_PASSWORD_MIN_LENGTH`), at most 256 bytes, any
+  characters including spaces and emoji, never truncated.
+- **Breached and common passwords are refused.** About 46,000 entries of 8 or more
+  characters from the NCSC list of the 100,000 passwords most seen in breaches are
+  compiled into the binary and compared case-insensitively. The check is local: no
+  password, hash or hash prefix leaves the server.
+- The email address, its part before the `@`, and a single repeated character are
+  refused.
+- No forced periodic rotation, no hints, no knowledge-based questions.
+
+### Why PBKDF2 and not Argon2 or bcrypt
+
+The core uses only the Go standard library, and PBKDF2 is the password KDF it
+provides. At the OWASP-recommended 600,000 iterations of HMAC-SHA256 it is an accepted
+choice (and FIPS-approved), but it is not memory-hard: against GPU or ASIC attackers
+Argon2id gives more protection per unit of login latency. This is a deliberate
+trade-off of the zero-dependency rule, not an oversight. The hash format is versioned
+so a memory-hard KDF can be added later without a forced password reset.
+
+## Multi-factor authentication
+
+Users can add a [second step](Authentication#multi-factor-authentication) to sign-in:
+an authenticator app code (TOTP), a recovery code or a
+[security key](#security-keys-webauthn). The main protections are:
+
+- **It cannot be skipped,** except on a [remembered device](#known-devices) when the tenant
+  allows it (below). Direct sign-in and the authorization code flow use the same
+  checks. Legacy sign-in has no second step, so it refuses users who have MFA. If the
+  database fails, the key is missing, or a secret cannot be decrypted, sign-in fails. It
+  never falls back to only the password.
+- **Each code works once, across all instances.** Using a code and saving that it was
+  used happen in one update, which succeeds only if the record has not changed.
+- **Guesses are counted before they are checked,** and all instances share the count.
+  Each [lock](Authentication#wrong-codes) lasts longer than the last, and knowing the
+  password does not reset the count.
+- **An `mfa_token` is not enough to sign in.** It needs the same application and an unused
+  code. It stops working after 5 minutes, or if the user's password or MFA setup changes,
+  or their account is disabled.
+- **A stolen user token is not enough to change MFA,** for a user with a password.
+  Turning it on needs the password. Turning it off or replacing the recovery codes needs
+  the password and a code. A user with an OPAQUE record has no password to give, so a
+  sign-in in the last 5 minutes stands in for it (see
+  [OPAQUE sign-in](#opaque-sign-in-experimental)). An administrator's token is different:
+  see below.
+
+It also has limits:
+
+- **TOTP can be phished.** A fake sign-in page can pass on a password and code while the
+  code still works. A [security key](#security-keys-webauthn) is checked against the origin,
+  but a user can still choose a code, so this stays until tenants can require keys.
+- **Tenants cannot require MFA,** and tokens do not say how the user signed in (there is
+  no `amr` claim). Your APIs cannot tell whether a session used MFA.
+- **MFA applies when signing in.** Refreshing a session, and changing or resetting the
+  password, do not need a code. A password reset does not turn MFA off.
+- **Administrators can turn MFA off without a code,** including their own, so a stolen
+  administrator token or the root admin key can do it too. This is recorded as
+  `user.mfa.reset`, and the user gets an email.
+- **Anyone who knows a user's password can keep their MFA locked,** for up to 24 hours at
+  a time (or `CHABI_LOCKOUT_DURATION`, if that is longer). Guessing then stops, but the
+  user cannot sign in either. An administrator can unlock it, but a new lock can follow
+  until the password changes. Alert on `user.mfa.locked`.
+- **Turning MFA on can miss a sign-in.** A password sign-in that is already in progress
+  can open a session just after the others are ended. Users can check their
+  [sessions](Authentication#sign-out) afterwards. Access tokens from the ended sessions
+  also still pass offline checks until they expire.
+- **On MongoDB, a network split can briefly hide that MFA was just turned on.** Until then,
+  a server that is still using the old primary may accept only the password. Codes still
+  cannot be used twice.
+- **`CHABI_MFA_KEY` cannot be changed** while anyone uses MFA. See
+  [the MFA key](Deployment#the-mfa-key).
+- **A remembered device skips the step,** if the tenant allows it. See
+  [known devices](#known-devices).
+
+## Known devices
+
+An application can turn on [known devices](Authentication#known-devices) with
+`track_devices`; it is off by default. The setting is the application's, so the person
+signing in cannot turn it off. On a tracking application, every session is on a known
+device, which the app names with a device token. What a device token can do:
+
+- **On its own, nothing.** It opens no session and is not a credential. Without
+  remembering, it only decides which device a session is listed under, and whether a
+  sign-in counts as new (and sends the new-device email).
+- **With the user's password, while the device is remembered, it skips the MFA step.**
+  This is the point of remembering, and its cost: for up to the tenant's
+  `mfa_remember_days`, the password and a copy of that token are enough to sign in. A
+  [social sign-in](#sign-in-with-google-or-github) counts as the first step here too, so a
+  linked provider account and a copy of that token are also enough.
+  Tenants choose this; it is off by default. Every skip is audited as
+  `user.mfa.skipped` with the device's ID.
+
+Protections:
+
+- **Only the hash is stored,** and the token is never shown again, listed, audited or
+  logged.
+- **Another user's, an unknown or a removed token counts as none:** the sign-in makes a
+  new device. The answer does not say which it was.
+- **Trust is checked after the password,** and only for a device of that user, with a
+  `trusted_until` in the future, while the user's MFA is not locked, while the tenant's `mfa_remember_days` is above 0 (read
+  from the main database, so setting it to 0 applies at once, even with Redis), and with
+  a trust stamp that matches. Anything else, a database error included, asks for the
+  code.
+- **The trust stamp** is an HMAC of the device, the user's password hash and their MFA
+  record, with a key derived from `CHABI_MFA_KEY`. Changing the password, or turning MFA
+  off and on again, ends every device's trust even if clearing it failed. Trust is also
+  cleared explicitly on those changes, on an account or MFA lock, on removing the device,
+  on `forget-remembered`, when an administrator turns the user's MFA off, and when an
+  administrator disables the user.
+- **Only applications that track devices use them.** A non-tracking application never
+  reads a device token and never skips the MFA step, whatever trust a device has.
+  `track_devices` is cached with the rest of the application, so in the
+  [rare cases](Deployment#if-redis-fails) where an instance uses an old copy, it can
+  keep honouring trust after `track_devices` is turned off for up to `CHABI_CACHE_TTL`
+  (30 seconds by default), plus any clock difference. Setting the tenant's
+  `mfa_remember_days` to 0 is read from the main database and stops every skip at once.
+- **A skip counts only on the remembered device.** The session of a sign-in that skipped
+  the MFA step is opened on that device or not at all: if the device is removed at any
+  point after the trust check, the sign-in answers `mfa_required` instead. The skip
+  (`user.mfa.skipped`) and the sign-in time are recorded only once the session is open.
+- **Only a completed MFA step with `remember_device` sets trust,** whether it was done
+  with a code or a security key. A sign-in that skipped the step does not extend it. A
+  lock set by wrong codes or wrong security-key answers ends the trust.
+- **Removing a device signs out every session on it,** and a session being opened on a
+  device at the same moment is refused or removed: each database stores the session and
+  then checks that the device still exists (on MongoDB, with the same parent check as
+  other records). A sign-in refused that way is retried once on a new device, so it
+  neither fails nor lands on the removed one, unless it skipped the MFA step on that
+  device (see above). It is retried only if the device is really gone, and only the
+  session is retried, never the authorization code, so no sign-in stores two sessions.
+  The retry can send a second new-device email if the first new device was the one
+  removed.
+- **A refresh on an application that no longer tracks devices** leaves the session's
+  device as it was. Refresh reads the application through the same cache, so in the
+  [rare cases](Deployment#if-redis-fails) described for `track_devices` above, an
+  instance with an old copy can still record the refresh on the
+  device for up to `CHABI_CACHE_TTL`.
+
+Limits:
+
+- **The token does not change.** A copy keeps working, for as long as the device exists,
+  as described above. Rotating it on each sign-in would lose the device whenever an app
+  missed a response, or two tabs signed in at once. Remove the device, or call
+  `forget-remembered`, to end a copy's use.
+- **It is not bound to the hardware.** Chabi cannot tell a copied token from the real
+  device, and the device's name comes from the user agent, which the client chooses.
+- **A grant can race a clear.** An MFA step with `remember_device` that finishes while
+  `forget-remembered` or a lock runs may set trust just after it was cleared. Password and
+  MFA changes are covered by the stamp, and a locked MFA step is never skipped while the
+  lock lasts. Users can see `trusted_until` in their device list.
+- **If clearing fails, the change still happens.** The failure is logged. After a lock,
+  that means the trust is back once the lock ends.
+- **Devices do not expire by age.** They last until the user, an administrator or the
+  limit of 50 per user removes them, or the user is deleted. Past the limit, a new device
+  replaces the least recently seen one without an active session, or else the least
+  recently seen one, and signs it out (`user.device.evicted`). Someone who can sign in as
+  the user can therefore push out their remembered devices.
+- **Only tracking applications send the new-device email.** Someone who has the password
+  (and passes the MFA step, if the user has one) can sign in through an application of
+  the same tenant that does not track devices, and the user gets no email. The sign-in
+  is still audited. Turn `track_devices` on for every application of a tenant if the
+  email must cover every sign-in.
+- **Trust is not bound to the application.** Devices are the user's, so a device
+  remembered through one tracking application skips the MFA step in every tracking
+  application of the tenant.
+- **Refreshing records the refresh caller as the device's last IP address and user
+  agent.** For an app that refreshes from its own server (a backend for frontend), that
+  is the server, not the user's browser.
+- **The new-device email is sent after every sign-in step has passed,** so it tells the
+  user about a sign-in that succeeded, not one that was tried. It has the device's name,
+  the IP address and the application's name, and no token.
+
+## Security keys (WebAuthn)
+
+[Security keys and passkeys](Authentication#security-keys-webauthn) can replace the code
+at the second step of sign-in. They are **new and not independently reviewed**, and Chabi
+makes no claim of FIDO certification or full WebAuthn conformance. They are a second factor
+only: the password still comes first, and signing in with a passkey alone is
+[not built](Roadmap). The protocol is checked by the `src/webauthn` module, which uses
+the go-webauthn library; the core reaches it only through an interface.
+
+What they protect against, and how:
+
+- **A response made for another site does not verify.** Chabi checks the origin in the
+  browser's answer against the application's `webauthn_origins`, the relying party ID hash
+  against its `webauthn_rp_id`, the challenge, the signature, and that the user was present.
+  A look-alike site gets an answer that Chabi refuses. This is what these checks do. They do
+  not help if the user approves a key on a page that really has your origin, for example
+  after a script was injected into your app.
+- **A key cannot sign anyone in by itself.** A WebAuthn answer is accepted only together
+  with an unexpired `mfa_token`, which exists only after the right password. The same
+  checks apply to direct sign-in and the authorization code flow.
+- **A challenge works once.** It is random, lasts 5 minutes, is bound to the user, the
+  application and the MFA record, and is used up by the finishing step whatever the result.
+  A replayed answer fails.
+- **Guesses are counted before they are checked,** with the same count and lock as wrong
+  codes, so many answers sent at once do not give extra tries.
+- **Only the user's own keys work.** A key is looked up among the user's keys for the
+  application's relying party. Another user's key fails.
+- **Using a key is saved atomically.** If another request used the key at the same moment,
+  one of them fails.
+- **A sign count that goes back is refused,** and recorded as `user.mfa.webauthn_clone_suspected`.
+- **Adding a key needs the password and a code,** and removing one needs the password, so a
+  stolen access token alone cannot add a key of the attacker's. Users get an email for both.
+- **Keys end with MFA.** Turning MFA off, resetting it or setting it up again makes the keys
+  stop working, so an old key cannot come back with new codes.
+- **Every WebAuthn route is rate limited** per IP before anything is checked.
+- **Without the verifier, nothing is reachable:** every route and field answers `404`.
+
+Limits:
+
+- **No attestation trust.** Chabi accepts any authenticator whose response verifies. It
+  cannot restrict the makes or models users register. The authenticator's identifier is
+  stored but not used.
+- **TOTP and recovery codes stay.** A user needs MFA with an authenticator app first, and
+  still needs a code to turn MFA off or replace the recovery codes. A key does not replace
+  them, so anyone who can phish a code still has those paths. Where a key is available, users
+  can still choose a code at sign-in: Chabi does not require the key.
+- **Clone detection is partial.** The sign-count rule only works when the saved or the new
+  count is not zero. Many passkeys always send zero, and zero after zero is accepted.
+- **User verification is preferred, not required,** so a key without a PIN or biometric
+  check can pass. User presence is always required.
+- **The `mfa_required` answer tells someone who knows the password that the user has a key**
+  (`details.webauthn`).
+- **Keys can sit on a synced passkey provider.** A key reports whether it is backed up
+  (`backed_up`), and Chabi does not act on it.
+- **Up to 10 keys,** checked when adding starts and when it is confirmed. Requests sent at
+  once can slightly exceed it. Each needs the password and a fresh code.
+- **No minimum RSA key size** is set: Chabi accepts the sizes the library accepts.
+- **A stray key record can remain on MongoDB** if deleting keys after MFA is turned off
+  fails. It never counts, and is removed when the same authenticator is added again.
+- **Phone and browser support, and how an Android app or iOS app is tied to your domain, are
+  not tested** with real devices.
+
+## Sign in with Google or GitHub
+
+[Signing in with Google or GitHub](Authentication#sign-in-with-google-or-github) is
+**new and not independently reviewed**, and off unless `CHABI_SOCIAL_KEY` is set. It is a
+client of the providers' authorization code flow with PKCE, with a checked ID token for
+Google. Chabi makes no claim of OpenID Connect certification or conformance for it, and is
+not an OpenID Provider for this feature. The code is in `internal/social`, which uses only
+the standard library and Chabi's own `jwt` package.
+
+What it protects against, and how:
+
+- **No takeover by email.** A provider account signs in only the user it is linked to. An
+  address that already has an account is never signed in or linked by a provider account;
+  the owner signs in and links it, after the password. A test creates the account first and
+  checks that the provider sign-in is refused.
+- **Signing up is off by default** for each provider and tenant. A provider account that is
+  not linked and may not sign up is refused.
+- **The state is single use, bound and short.** It is random, lasts 10 minutes, and is used
+  up by the finish whatever the result. It is bound to the application, the provider, the
+  flow (sign-in or link), the user who started a link, and, in the authorization code flow,
+  the authorization request. Only its hash is stored, and the PKCE verifier and nonce are
+  stored sealed.
+- **PKCE with S256 is used for both providers,** and the verifier is sent at the token
+  exchange. For Google the ID token must carry the nonce of this sign-in.
+- **The ID token is checked** before anything in it is used: RS256 only, signature against
+  Google's keys, issuer, audience (only your client ID), `azp`, expiry, issue time, nonce,
+  `email_verified` as the JSON `true`, and `hd` against the tenant's `allowed_domains`.
+  GitHub's email must be both primary and verified.
+- **Outbound calls are limited.** Fixed endpoints, 10 seconds, no redirects followed, bodies
+  read up to 1 MiB, non-2xx answers and GitHub's 200-with-`error` refused.
+- **The callback must be registered.** `redirect_uri` is compared character for character with
+  the application's `redirect_uris` at the start and again at the finish.
+- **MFA still applies,** to a code or a security key. A locked or disabled user stays out.
+- **Linking and unlinking need the password** (or a recent sign-in for a user without one).
+  The only way in cannot be unlinked.
+- **Secrets stay secret.** Provider client secrets are stored sealed with `CHABI_SOCIAL_KEY`
+  and never returned, audited or logged. Codes, states, verifiers, nonces, ID tokens,
+  provider tokens and provider response bodies are not logged or audited either. Only a
+  fixed reason goes to the log and audit trail.
+- **Every provider failure is one answer,** `external_sign_in_failed`, so a client learns
+  nothing about the provider's side. The reason is in the audit trail.
+- **The credential endpoints are rate limited** per IP in REST, GraphQL and gRPC: sign-in
+  start and finish, link start and finish, and unlink. Listing linked accounts is not.
+- **Without the key,** the user routes answer `404` and the admin calls answer `403`
+  `social_login_unavailable`.
+
+Limits:
+
+- **Chabi trusts the provider's email verification.** It accepts an email that Google or
+  GitHub says is verified. If a provider verifies addresses badly, a sign-up with that
+  address gets an account. Sign-up is off until a tenant turns it on.
+- **A compromised provider account signs in,** unless the user has MFA. With MFA, the
+  provider account alone is not enough, but any MFA weakness still applies.
+- **No automatic linking.** A user who has a password account and later uses their Google
+  account gets `external_account_not_linked` until they link it. This is on purpose.
+- **GitHub tokens are discarded, not revoked.** Chabi uses GitHub's access token for two
+  reads and forgets it. The token stays valid at GitHub until it expires or the user revokes
+  the app there. Chabi stores no provider token for Google either.
+- **A social-only user can be locked out by failed passwords,** as a password user can.
+  Anyone who knows the email can fail password sign-ins, which are refused and counted
+  the same, until the account locks. Locks expire, and an administrator can clear them. A
+  provider sign-in of a locked user is refused too.
+- **The last sign-in method check counts every linked account,** including one whose provider
+  was turned off or removed later. A user without a password can be left with only a link
+  that cannot sign in. [Password reset](Authentication#password-reset) is the way back.
+- **The provider's email is not the user's email.** The link keeps the email the provider
+  sent when it was linked, and a changed email at the provider does not change the user's.
+- **Provider keys are cached.** Google's signing keys are cached for up to an hour and
+  refetched at most once a minute, so a key Google withdraws can still verify tokens for
+  that long.
+- **Changing or losing `CHABI_SOCIAL_KEY`** makes the stored client secrets and pending
+  sign-ins unreadable. Configure the providers again.
+- **The tests use fake providers.** The real Google and GitHub are never called, so the
+  providers' own behavior (their consent screens, rate limits, changes to their APIs) is
+  not tested.
+- **New, not independently reviewed.** Treat it as such until it has had an outside review.
+
+## OPAQUE sign-in (experimental)
+
+[OPAQUE sign-in](Authentication#opaque-sign-in-experimental) is **experimental, off by
+default and not independently reviewed**, and is served over REST only. Chabi uses an
+implementation of OPAQUE (RFC 9807) that runs the RFC's test vectors. The main
+protections are:
+
+- **The password never reaches Chabi,** at sign-up, sign-in, reset or switch. Chabi stores
+  the record the client uploads.
+- **Every start counts as a failed attempt,** for every account that exists, with a record
+  or not, until the proof is right (a right proof clears the count, even for an account
+  that is disabled or not verified yet), because the answer to a start lets the client
+  check one guess. A locked account gets `account_locked` and no answer to check.
+- **Starting a reset or a switch counts too.** For an existing account, the answer to a
+  registration start comes from the same server key as the answer to a sign-in start, so
+  with one sign-in's answer it also lets the client check one guess. A reset start (with
+  a reset token) and a switch start (with a recent sign-in) are refused for a locked
+  account and count as an attempt; a finished reset or switch clears the count.
+- **An email without a record gets an answer made from a made-up record,** the same record
+  every time: for an account without a record, the one for its user ID (the credential ID
+  its record will have); for an email without an account, the one for that email. Its
+  sign-in fails at the finish with `invalid_credentials`, as a wrong password does.
+- **The credential ID is `tenant_id:user_id`,** so the part of the answer to a start that
+  depends on the server's key stays the same when the account registers a record, switches
+  to a new one or resets it.
+- **A sign-in works once,** only for the application that started it, and only for 2
+  minutes. A wrong proof, and a sign-in that is unknown, used, expired or another
+  application's, all answer `invalid_credentials`.
+- **Each registration gives the user a new record,** and a registration can give its
+  record to one user only. Setting a password another way ends the record.
+- **MFA follows the proof** exactly as it follows a password.
+
+Its limits:
+
+- **An unknown email costs one fewer database write than a known one,** because only
+  known accounts have an attempt to count. The difference in time may show which emails
+  have accounts, as it can at password sign-in.
+- **An account without a record costs slightly more CPU than one with a record,** because
+  its made-up record is derived for each start. The difference in time may show which
+  accounts use OPAQUE.
+- **Over time, the answers can show that an email got an account.** An email without an
+  account gets a made-up record for the email, and an account one for its user ID, so
+  someone who sends the same first message before and after a sign-up (or an email
+  change) sees the part of the answer that depends on the key change.
+- **For a user with an OPAQUE record, an access token from a sign-in in the last 5 minutes
+  is enough to change the password, switch the record, or turn MFA on.**
+- **Someone who takes over an account can keep guessing its previous OPAQUE password**
+  against an answer they captured before the takeover, because their own sign-ins and
+  switches clear the count. Taking over replaces the user's record and ends their other
+  sessions, so it is not silent.
+- **A record retired by a password set another way** (a password change or a password
+  reset) stays stored until the user's next OPAQUE registration or the user's deletion,
+  so someone with the database and `CHABI_OPAQUE_KEY` could still guess the old password
+  offline.
+- **Anyone who knows an email can lock its account with sign-in starts,** as they can with
+  wrong passwords.
+- **A locked user cannot start an OPAQUE reset or switch** until the lock ends or an
+  administrator unlocks the account. A reset to a plain password
+  (`POST /api/v1/auth/password/reset`) still works, and ends the OPAQUE record.
+- **Starts sent at the same time can each get an answer before the count reaches the
+  limit,** as wrong passwords can at password sign-in. The credential rate limit bounds
+  this, but it is per client IP: an attacker with many addresses is not bound by it.
+- **A start that is never finished counts as a failed attempt.** A user who abandons
+  sign-ins can lock their own account.
+- **Chabi cannot see the password,** so it cannot refuse weak, common or breached ones.
+  Apps must check them on the device before sign-up, reset or switch.
+- **An infected device defeats it,** because the password is typed there.
+- **In a browser, the user trusts the site's JavaScript,** which handles the password.
+- **`CHABI_OPAQUE_KEY` cannot be changed or lost** while anyone uses OPAQUE sign-in.
+  With another key, their sign-ins fail.
+- **Mixed fields in an authorization request get different codes:** OPAQUE fields mixed
+  with others answer `invalid_input`, while mixing the password and MFA fields answers
+  `invalid_request`.
+
+## Tokens
+
+- **RS256, RS384 and RS512 only.** The verifier rejects every other `alg`, including
+  `none` and HMAC, before looking at a key — the algorithm-confusion attack has nothing
+  to grab. `guard.Config.Algorithms` and `jwt.Validation.Algorithms` can narrow the list.
+- **Each key ID means one algorithm.** The JWKS lists every key once per algorithm,
+  under a different `kid`, and the verifier refuses a `kid` used with any other `alg`.
+- **Signature first.** Claims are parsed only after the signature verifies.
+- **Strict parsing.** Exactly three segments, strict unpadded base64url, a 16 KiB size
+  cap. The parser is fuzzed.
+- **`exp` is mandatory**; a token without one is rejected.
+- **Keys of at least 2048 bits**, enforced when loading, generating and reading JWKS.
+- **Audience-bound.** `aud` is the application's `client_id`. The `guard` package
+  refuses to be constructed without an expected audience.
+- **Refresh tokens rotate and are single use**, decided by one atomic database update.
+  Reuse revokes the session.
+- **Revocation.** Chabi's own endpoints and introspection check the session, user and
+  tenant on every call. Offline verifiers learn of a revocation when the token expires.
+
+## OAuth 2.0 authorization code flow
+
+Built to the current best practice (RFC 9700, the OAuth 2.0 Security BCP) rather than
+the 2012 baseline:
+
+| Measure | Detail |
+|---|---|
+| PKCE is mandatory | For every application, confidential ones included. Only `S256`; `plain` is refused. |
+| Exact redirect matching | `redirect_uri` must equal a registered URI character for character. No wildcards, no prefix matching. On a mismatch Chabi answers with a JSON error and builds no redirect, so it cannot be used as an open redirector. |
+| Codes are single use | One atomic database update decides the winner among concurrent redemptions. |
+| Replay revokes | A code presented twice revokes the session and tokens issued from it. |
+| Short lifetime | 60 seconds. |
+| Hashed at rest | Only the SHA-256 of a code is stored. |
+| Bound to the client | A code is redeemable only by the application it was issued to, with the same `redirect_uri`. |
+| One failure, no retries | A wrong verifier or redirect URI spends the code. Every failure answers `invalid_grant` without saying which check failed. |
+| No implicit flow | `response_type=token` is rejected; tokens never appear in a URL. |
+| Issuer in the response | The redirect carries `iss` (RFC 9207) so clients can detect mix-up attacks. |
+| No page, no cookie, no redirect | Chabi serves no pages and never redirects a browser. The code is requested with a JSON call that reads and sets no cookie, so there is no ambient credential for another site to ride on, and an HTML form on another site cannot produce the request (`Content-Type` must be `application/json`). |
+| Browser origin | A browser may request a code only from an origin in the application's `allowed_origins`. |
+| Same defences as login | The authorization request shares the per-IP rate limit and the account lockout with the login API, and does not reveal whether the email or the password was wrong. |
+
+ID tokens are marked `token_use: id` and are refused as access tokens by Chabi and by
+the `guard` package; other verifiers should check that claim.
+
+Limits to know: there is no consent screen (every application in a tenant is
+first-party) and no browser single sign-on yet, so each application's flow asks for the
+password.
+
+## Request handling
+
+| Defence | Detail |
+|---|---|
+| Rate limiting | Per-IP token bucket on `/api/v1/auth/*`, `/api/v1/oauth/*`, `/api/v1/users/me/password` and `/api/v1/users/me/mfa/*`, and their GraphQL and gRPC equivalents, for each instance or, with Redis, all of them together. |
+| Account lockout | After N consecutive wrong passwords, for a fixed period. Signing in, changing the password and changing MFA settings share the count. |
+| Enumeration resistance | Unknown user and wrong password give the same response, and both cost one PBKDF2 computation. Forgot-password and resend-verification always answer `202`, with email sent in the background. With `CHABI_REQUIRE_EMAIL_VERIFICATION=true`, registering an address that has an account answers exactly like a new registration (same status, same shape, a placeholder user that is never stored, same password-hashing cost) and the owner is emailed instead. |
+| Input | Strict JSON (unknown fields rejected), 1 MiB body limit, per-field validation, control characters refused. |
+| SQL or MongoDB injection | SQL values are always bound parameters, and `LIKE` wildcards in filters are escaped. MongoDB queries treat user input only as text, never as an operator or a field name. |
+| Headers | `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, restrictive CSP, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, and HSTS when the issuer is `https`. |
+| CORS | Exact-match origin allow-list; credentials mode never enabled. Public applications are also checked server-side against their allowed origins. |
+| CSRF | The JSON API uses no cookies: tokens travel in the `Authorization` header, which browsers do not attach automatically. Chabi sets no cookies anywhere. |
+| Error bodies | Internal errors are logged with the request ID and reported as an opaque `internal_error`. |
+| Logs | Never contain passwords, tokens or secrets — except the development mailer (below). |
+| Timeouts | Read, header, write and idle timeouts on the server; header size capped. |
+
+## Tenant isolation
+
+Enforced in storage, in tokens and in the management API, as described in
+[architecture.md](Architecture#multi-tenancy). The test suite attacks each layer
+separately: a tenant administrator of A against tenant B's paths (expects `403`),
+tenant B's IDs under tenant A's path (expects `404`), cross-tenant role assignment,
+cross-tenant introspection and refresh.
+
+## Audit trail
+
+Security-relevant events are recorded per tenant with actor, target, IP address, user
+agent and request ID: sign-ins and failures, lockouts, refreshes, reuse detection,
+logouts, password and email changes, social sign-ins, links and failures
+(`user.external.*`), new, remembered and removed devices, skipped MFA steps, and every
+administrative change. Read them at
+`GET /api/v1/tenants/{id}/audit-events`.
+
+A failure to write an audit event is logged but does not fail the operation, so the
+trail is best-effort rather than transactional.
+
+## Known trade-offs
+
+These are decisions, with their cost stated.
+
+- **Lockout can be used to lock someone out.** Anyone who knows an email address can
+  lock that account by failing repeatedly. Lockouts expire on their own, are audited,
+  and can be cleared by an administrator. The alternative — no per-account limit —
+  leaves accounts open to distributed guessing.
+- **A locked or disabled account is acknowledged.** `account_locked` reveals that the
+  address has an account; `account_disabled` is only shown after a correct password.
+  Registration reveals whether an address is taken (`409 email_taken`) unless
+  `CHABI_REQUIRE_EMAIL_VERIFICATION=true`, which moves that answer to the owner's
+  inbox. Without required verification there is no inbox to move it to.
+- **Roles in tokens are a snapshot.** A removed role keeps working offline until the
+  next refresh. Shorten the access-token lifetime, or introspect.
+- **Refresh reuse detection has false positives.** A client that retries a refresh
+  after a lost response is indistinguishable from an attacker and loses its session.
+- **Without Redis, the rate limiter is per process and in memory.** With several
+  instances the effective limit is multiplied; it also resets on restart. Use
+  [Redis](Deployment#redis) or a limit at the proxy to share it. If Redis fails, each
+  instance goes back to its own limit.
+- **Cached application and tenant records can be out of date in rare cases.** If Redis
+  fails during a change, an instance may still accept a disabled application or old
+  client secret for up to `CHABI_CACHE_TTL`, plus any clock difference. See
+  [when this can happen](Deployment#if-redis-fails). Caching is off without Redis.
+- **`/metrics` is unauthenticated.** Restrict it at the proxy or disable it.
+- **The development mailer logs tokens.** `CHABI_MAILER=log` writes verification and
+  reset tokens to the log so the flows can be exercised without SMTP. Chabi warns at
+  startup; never use it in production.
+- **The root admin key is a single shared secret** with no expiry and no per-person
+  attribution. Use tenant administrators for routine work.
+- **MFA has limits,** including phishing and lockouts. See
+  [multi-factor authentication](#multi-factor-authentication).
+- **Device tokens do not rotate,** and a remembered device skips MFA with the password
+  alone. See [known devices](#known-devices).
+- **OPAQUE sign-in is experimental and has limits** of its own. See
+  [OPAQUE sign-in](#opaque-sign-in-experimental).
+- **Sign in with Google or GitHub is new and has limits** of its own. See
+  [Sign in with Google or GitHub](#sign-in-with-google-or-github).
+- **Tokens are bearer tokens.** No proof-of-possession (DPoP, RFC 9449) yet; a copied
+  access token is usable by whoever holds it until it expires.
+- **The password blocklist is a fixed list** of about 46,000 entries compiled into the
+  binary, not a live breach database. It stops the most common passwords, not every
+  breached one.
+
+## Tutorial compatibility mode
+
+`CHABI_LEGACY_TUTORIAL_API=true` serves the original tutorial's challenge-response
+login. Its stored verifiers are password-equivalent — a copy of the
+`legacy_credentials` table is enough to log in as those users — so the statement above
+that a database copy yields no usable credential does **not** hold for accounts created
+through it. It is off by default, warns at startup, and is for migration only. See
+[legacy-tutorial-api.md](Legacy-Challenge-Sign-In).
+
+## Building a secure browser app
+
+Chabi never runs in the browser, but the application in front of it usually does,
+and that is where most token theft happens. These are the defences that matter, in
+order. The [full-stack example](https://github.com/rabbicse/chabi/tree/master/examples/fullstack) implements all of them and its
+end-to-end checks test each one.
+
+### Keep tokens out of JavaScript
+
+Cross-site scripting (XSS) is the most common web vulnerability, and any token that
+JavaScript can read, XSS can steal and send elsewhere.
+
+| Where the browser keeps the token | XSS can steal it? | Notes |
+|---|---|---|
+| `localStorage` / `sessionStorage` | **Yes**, and it persists | Avoid. |
+| A cookie readable by JavaScript | **Yes** | Avoid. |
+| JavaScript memory only (SPA with PKCE) | Can be used while the page is open; harder to exfiltrate | Acceptable for SPAs with no server. Re-authenticate or use a refresh token on reload. |
+| **Nowhere: a backend for frontend** keeps tokens server-side, the browser holds an `HttpOnly` encrypted session cookie | **No** | Recommended. XSS can still act as the user while the page is open, but cannot take the tokens away. |
+
+### Stop XSS from running
+
+- **Escape by default.** Use a framework that escapes output (React, Vue, Angular,
+  server templates) and avoid its escape hatches (`dangerouslySetInnerHTML`, `v-html`,
+  `|safe`). If you must render HTML from users, sanitise it with a maintained
+  sanitiser.
+- **Content-Security-Policy with a nonce**, new for every response:
+  `script-src 'self' 'nonce-…' 'strict-dynamic'; object-src 'none'; base-uri 'none';
+  frame-ancestors 'none'; form-action 'self'`. Injected `<script>` tags, inline event
+  handlers and `javascript:` URLs then do not run. Avoid `'unsafe-inline'` for
+  scripts.
+- **Never reflect text from the URL.** Map error codes to fixed messages instead of
+  printing a `?message=` parameter.
+- **Validate URLs you render or redirect to.** Only `https:` links; only relative
+  paths (not `//host` or `/\host`) for post-login redirects.
+- **`X-Content-Type-Options: nosniff`** so uploads and API responses are never
+  interpreted as scripts.
+
+### Stop cross-site request forgery
+
+Cookies are sent automatically, so any app that uses them must make sure requests come
+from its own pages:
+
+- `SameSite=Lax` (or `Strict`) on the session cookie.
+- Every state change is a `POST`, `PUT`, `PATCH` or `DELETE`, sign-out included.
+- Check `Origin` (or `Sec-Fetch-Site`) against your own origin on those requests, or
+  use a synchronizer token. `SameSite` alone does not cover subdomains or older
+  browsers.
+
+An app that sends tokens in the `Authorization` header instead of cookies (an SPA, or
+a mobile app) is not exposed to CSRF, which is why Chabi's own API is not.
+
+### Cookie settings
+
+`HttpOnly; Secure; SameSite=Lax; Path=/`, a `__Host-` name prefix (which forbids
+`Domain` and requires `Secure`, so sibling subdomains cannot plant or overwrite it),
+and contents encrypted with an authenticated cipher such as AES-GCM under a
+server-side secret.
+
+### Everything else
+
+- **Clickjacking:** `frame-ancestors 'none'` and `X-Frame-Options: DENY`.
+- **HTTPS everywhere** with HSTS; `Secure` cookies are dropped over plain HTTP.
+- **Refresh in one place** and merge concurrent refreshes, or rotation's reuse
+  detection will sign users out (and teach them to ignore it).
+- **Sign out through Chabi** (`/api/v1/auth/logout`) so the session dies on the
+  server, not just in one browser.
+- **Authorize on the server.** Hiding a button is presentation; the API checks the
+  permission on every request.
+- **Short access tokens** (minutes). The refresh token carries the session.
+- **Client IP addresses.** Behind a BFF, forward the client address so Chabi's rate
+  limit and session records see users rather than your server; see the
+  [example](https://github.com/rabbicse/chabi/blob/master/examples/fullstack/README.md#client-ip-addresses).
+- **Dependencies:** lock files committed, automated updates, and no secrets in
+  anything bundled for the browser (in Next.js, nothing secret may start with
+  `NEXT_PUBLIC_`).
+
+## Verifying a release
+
+From the first release after 0.2.0, every archive, the `SHA256SUMS` file and the SPDX
+SBOM carry a signed build-provenance attestation, the archives also carry a signed
+SBOM attestation, and the container image is signed with cosign. All signatures are
+keyless: they are made with the release workflow's own GitHub identity and recorded
+in the public Sigstore transparency log, so there is no long-lived signing key to
+steal.
+
+```sh
+# Binaries: was this archive built by Chabi's release workflow from this repository?
+gh attestation verify chabi_v0.3.0_linux_amd64.tar.gz --repo rabbicse/chabi
+
+# Container image
+gh attestation verify oci://ghcr.io/rabbicse/chabi:0.3.0 --repo rabbicse/chabi
+cosign verify ghcr.io/rabbicse/chabi:0.3.0 \
+  --certificate-identity-regexp '^https://github.com/rabbicse/chabi/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+The SBOM (`chabi_<version>.spdx.json`) is attached to each GitHub release.
+
+## Hardening checklist
+
+- [ ] Leave `CHABI_LEGACY_TUTORIAL_API` off, or turn it off as soon as migration is done.
+- [ ] Serve Chabi only over HTTPS; set `CHABI_ISSUER` to the `https://` URL.
+- [ ] Set `CHABI_ADMIN_KEY` from a secret manager; rotate it by restarting with a new value.
+- [ ] `CHABI_MAILER=smtp`.
+- [ ] Use PostgreSQL with TLS (`sslmode=verify-full`), MySQL with TLS (`tls=true`), or
+      MongoDB with TLS (`tls=true`) and access control. Give Chabi its own database user.
+      Chabi has not been [tested with MongoDB over TLS](Deployment#mongodb).
+- [ ] If you use Redis: TLS (`rediss://`), a password, a private network, and
+      `CHABI_REDIS_SECRET` from a secret manager.
+- [ ] Mount `CHABI_KEYS_DIR` from a volume only Chabi can read; back it up.
+- [ ] Set `CHABI_KEYS_ENCRYPTION_KEY` (from a secret manager, not stored with the
+      keys) so key files and their backups are encrypted.
+- [ ] To offer MFA, set `CHABI_MFA_KEY` from a secret manager and back it up apart from
+      the database. Every instance needs the same value. Ask administrators to turn MFA
+      on, because Chabi cannot require it. Keep every server's clock accurate.
+- [ ] Leave `CHABI_OPAQUE_KEY` unset unless you accept an experimental sign-in that has
+      not been independently reviewed. If you set it, use a secret manager, give every
+      instance the same value and back it up apart from the database.
+- [ ] Leave `CHABI_SOCIAL_KEY` unset unless you want sign-in with Google or GitHub, which is
+      new and not independently reviewed. If you set it, use a secret manager, give every
+      instance the same value and back it up apart from the database. Leave `allow_sign_up`
+      off for a provider unless you accept the accounts it creates.
+- [ ] `CHABI_REQUIRE_EMAIL_VERIFICATION=true`: unverified addresses cannot sign in,
+      and registration stops revealing which addresses have accounts.
+- [ ] Set `CHABI_TRUST_PROXY_HEADERS=true` **only** behind a proxy that overwrites
+      `X-Forwarded-For`; otherwise leave it `false`.
+- [ ] Block or restrict `/metrics`.
+- [ ] Keep access-token lifetimes short (the default is 15 minutes).
+- [ ] Ship logs somewhere durable and alert on `token.reuse_detected`, `user.locked`,
+      `user.mfa.locked` and `user.mfa.reset`. These are audit events, not log messages.
+- [ ] Give each application its own `client_id`; do not share secrets between services.

@@ -1,0 +1,578 @@
+<!-- Generated from CHANGELOG.md at rabbicse/chabi@d01d997. Edit the file in the repository, not this page. -->
+
+# Changelog
+
+All notable changes to CHABI (চাবি) are recorded here. CHABI was called Keyora up to
+and including 0.2.0; the entries for those releases use the old name. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows
+[Semantic Versioning](https://semver.org/). Before 1.0, minor versions may contain
+breaking changes; they are marked **Breaking**.
+
+## [Unreleased]
+
+### Added
+
+- **Cursor paging on every list,** over REST (`cursor` query parameter,
+  `meta.pagination.next_cursor`), GraphQL (`cursor` argument, `nextCursor`) and gRPC
+  (`optional string cursor`, `next_cursor`). A page starts right after the last item of
+  the previous one, so records deleted while a client pages through a list make it neither
+  repeat nor skip one, and records created meanwhile do not shift the pages, which
+  `offset` cannot promise. A cursor works only on the
+  list and filters it came from. Offset paging and `total` are unchanged.
+
+- **A five-minute quick start.** [`examples/quickstart`](https://github.com/rabbicse/chabi/tree/master/examples/quickstart) has one small
+  program each in Node.js, Go, Java, C# (.NET 10), Python and Ruby, with no packages to
+  install, that creates a tenant and an application, signs a user up and in and calls
+  `GET /api/v1/users/me`. The README quick start and `docs/getting-started.md` now start
+  with Docker and these programs; the curl script and the full-stack guide follow as the
+  full way. CI runs every program against a real Chabi.
+- **The tutorial-compatibility API says it is deprecated.** While
+  `CHABI_LEGACY_TUTORIAL_API` is on, every response from its endpoints (errors and rate
+  limits too) carries `Deprecation: @1796342400` (RFC 9745; 2026-12-04) and a
+  `Link: <…/docs/legacy-tutorial-api.md#migrating-to-chabis-api>; rel="deprecation"`
+  header. Set the new `CHABI_LEGACY_TUTORIAL_SUNSET` (a date such as `2027-06-30`) to also
+  send a `Sunset` header (RFC 8594) telling clients when you plan to turn the mode off.
+  Chabi's own API is unchanged. Browsers can read the three headers through CORS.
+
+- **Sign in with Google or GitHub. New, not independently reviewed, off by default.** Users
+  can sign up, sign in and link their accounts with Google or GitHub, over REST, GraphQL and
+  gRPC. Chabi is a client of the providers' authorization code flow with PKCE and, for
+  Google, a checked ID token (RS256, issuer, audience, nonce, `email_verified`, and `hd`
+  against the tenant's allowed domains). GitHub's email must be primary and verified. This
+  is not an OpenID Connect certification claim. Your app sends the user to the
+  `authorization_url` Chabi returns and brings the provider's `code` and the `state` back;
+  Chabi serves no page and never redirects. **A provider account signs in only the user it
+  is linked to: it is never matched by email.** Signing up is off by default for each
+  provider and tenant. A user with MFA still gives a code or a security key, unless the
+  application tracks devices and the user sends the `device_token` of a device remembered
+  for MFA, which skips the step as after a password. A social sign-in does not reset the
+  wrong-password count, even when it skips MFA on a remembered device.
+  - **For apps:** new REST routes `POST /api/v1/auth/external/{provider}/start` and
+    `/finish`, `GET /api/v1/users/me/external-identities`, `POST
+    /api/v1/users/me/external-identities/{provider}/start` and `/finish`, `POST
+    /api/v1/users/me/external-identities/{id}/remove`, and, for tenant administrators,
+    `GET /api/v1/tenants/{tenant_id}/identity-providers` and `PUT` and `DELETE` on
+    `/api/v1/tenants/{tenant_id}/identity-providers/{provider}`. The client secret is
+    write-only. `POST /api/v1/oauth/authorize` also accepts `external_state` and
+    `external_code` in place of `email` and `password` (gRPC `AuthorizeRequest` fields 19
+    and 20, GraphQL `externalState` and `externalCode`); mixing them with other credentials
+    is `invalid_request`. The finish (`POST /api/v1/auth/external/{provider}/finish`,
+    GraphQL `finishExternalLogin`, gRPC `FinishExternalLoginRequest` field 6) accepts
+    `device_token` and answers with `device`, as a password sign-in does. GraphQL has `startExternalLogin`, `finishExternalLogin`,
+    `myExternalIdentities`, `startExternalLink`, `finishExternalLink`,
+    `unlinkExternalIdentity`, `identityProviders`, `setIdentityProvider` and
+    `deleteIdentityProvider`, and gRPC the matching RPCs, with the new
+    `IdentityProviderService`. New error codes: `social_login_unavailable` and
+    `external_account_not_linked` (403), `provider_not_configured`,
+    `external_identity_in_use` and `last_sign_in_method` (409), `external_sign_in_failed`
+    (401) and `invalid_external_state` (400). Linking needs the password (or a recent
+    sign-in for a user without one), and the user gets an email when an account is linked or
+    unlinked. New audit events: `user.external.signed_up`, `user.external.linked`,
+    `user.external.unlinked`, `user.external.failed` (with a `reason`),
+    `identity_provider.updated` and `identity_provider.deleted`. Sign-in and link start and
+    finish and unlink are rate limited like the other credential endpoints. See
+    `docs/authentication.md`.
+  - **Example:** the full-stack example (`examples/fullstack`) shows "Continue with Google" and
+    "Continue with GitHub" on its sign-in page when `SOCIAL_PROVIDERS` is set, and
+    `configure.sh` sets it up with placeholder Google credentials when `CHABI_SOCIAL_KEY` is
+    set. The client secret stays on the Next.js server, and a callback that does not match
+    the sealed state cookie is refused before Chabi is called.
+  - **Users without a password:** a sign-up with a provider creates a user with no password.
+    A password sign-in is refused for such a user, counted and as slow as a wrong password,
+    and password reset sets a first password. The check that keeps a user's last way to sign
+    in counts every linked account, including one whose provider was later turned off.
+  - **For operators:** set `CHABI_SOCIAL_KEY` (base64 of at least 32 random bytes) to turn it
+    on; without it the user routes answer `404 not_found` and configuring a provider answers
+    `403 social_login_unavailable`. Keep the key apart from the database and do not change or
+    lose it: it seals the providers' client secrets. Chabi needs outbound HTTPS to Google
+    and GitHub. New migrations `0010_social.sql` (PostgreSQL and SQLite) and
+    `0007_social.sql` (MySQL) add the tables `identity_providers`, `external_identities` and
+    `external_logins`; MongoDB gets three collections and their indexes. Older servers can
+    keep running during the update.
+  - **Limits:** Chabi trusts the provider's email verification, a compromised provider
+    account signs in unless the user has MFA, GitHub's access token is discarded but not
+    revoked, and the tests use fake providers and never call the real ones. See
+    `docs/security.md`. Only Google and GitHub are supported.
+- **Security keys (WebAuthn) as a second factor. New, not independently reviewed, not FIDO
+  certified.** After the password, a user who has MFA can sign in with a security key or
+  passkey in place of a code, over REST, GraphQL and gRPC. **It is a second factor only:**
+  signing in with a passkey alone (passwordless) is not built and stays on the roadmap.
+  Chabi checks the origin, the relying party ID, the challenge, the signature and user
+  presence, and trusts no attestation. Adding a key needs MFA with an authenticator app,
+  the password and a code; removing one needs the password. A user has up to 10 keys, and
+  they stop working when MFA is turned off or reset. The `chabi` command always includes the
+  verifier (the new `src/webauthn` module, built on go-webauthn v0.18.2); a build without it
+  answers `404 not_found` on every WebAuthn route and field.
+  - **For apps:** applications have two new fields, `webauthn_rp_id` and `webauthn_origins`
+    (in REST, GraphQL `webauthnRpId` and `webauthnOrigins`, and gRPC). Keys work for an
+    application only when both are set; setting just one is `validation_failed`. New REST
+    routes: `GET` and `POST /api/v1/users/me/mfa/webauthn`, `POST
+    /api/v1/users/me/mfa/webauthn/confirm`, `POST /api/v1/users/me/mfa/webauthn/{id}/remove`
+    and `POST /api/v1/auth/login/mfa/webauthn`. `POST /api/v1/auth/login/mfa` and
+    `POST /api/v1/oauth/authorize` also accept `webauthn_challenge_id` and
+    `webauthn_credential` in place of `mfa_code`; mixing them is `invalid_request`. The
+    `mfa_required` answer has `details.webauthn: "true"` when the user has a key for the
+    application. `GET /api/v1/users/me/mfa` now returns `webauthn_credentials`. GraphQL has
+    `myWebauthnCredentials`, `beginWebauthnRegistration`, `confirmWebauthnRegistration`,
+    `removeWebauthnCredential` and `beginWebauthnLogin`, and gRPC has the matching RPCs.
+    **GraphQL's `loginMfa(mfaCode:)` changed from `String!` to `String`.** Queries that pass
+    a code still work, but generated client types now see it as nullable. New error codes:
+    `webauthn_not_configured`, `webauthn_not_available`, `too_many_webauthn_credentials` and
+    `webauthn_credential_exists` (409), `invalid_webauthn_credential` (401) and
+    `invalid_webauthn_registration` (400). New audit events: `user.mfa.webauthn_added`,
+    `user.mfa.webauthn_removed` and `user.mfa.webauthn_clone_suspected`. Users get an email
+    when a key is added or removed. See `docs/authentication.md`.
+  - **For operators:** new migrations `0008_webauthn.sql` (PostgreSQL and SQLite) and
+    `0005_webauthn.sql` (MySQL) add two columns to `applications` and the tables
+    `webauthn_credentials` and `webauthn_challenges`; MongoDB gets two collections and
+    their indexes. Older servers can keep running during the update. **The cached
+    application record is now `application:4`** (it also gains known devices' field,
+    below), so a shared Redis cache refills after the upgrade, and servers of different
+    versions do not read each other's cached applications. The new `src/webauthn` module is tagged with every release
+    (`src/webauthn/vX.Y.Z`).
+  - **Limits:** the tests use a software authenticator, not real devices. Chabi accepts any
+    RSA key size the library accepts. See `docs/security.md`.
+- **Known devices, for applications that turn them on.** An application with the new
+  `track_devices` setting (off by default; GraphQL `trackDevices`) opens every session on
+  a device, which the user can list, rename and remove; removing a device signs out every
+  session on it. A sign-in on a new device, when the user already has one, sends them an
+  email ("New sign-in to your account"). Tenants can let users skip the MFA step on a
+  device they choose to remember, for up to 30 days. It works through REST, GraphQL and
+  gRPC, and with every database. **Existing applications, and the apps in `examples/`,
+  need no change:** with `track_devices` off, sign-ins work as before, make no devices and
+  send no email. The setting is the application's, so the person signing in cannot turn it
+  off; but someone with the password can sign in through a non-tracking application of
+  the same tenant without an email (see `docs/security.md`).
+  - **For apps that turn it on:** the first sign-in on a device returns `device: {id, token}`. Keep the
+    token and send it as `device_token` with `POST /api/v1/auth/login`, `/login/mfa`,
+    `/opaque/login/finish` and `POST /api/v1/oauth/authorize`; an unknown or another
+    user's token simply makes a new device. **Update your app to keep and send it:** an
+    app that does not makes a new device at every sign-in, and from the second one on
+    the user gets a new-device email each time. `remember_device: true` at the MFA step (or
+    at `authorize` with `mfa_code`), done with a code or a security key, remembers the
+    device. New routes:
+    `GET /api/v1/users/me/devices`, `PATCH` and `DELETE /api/v1/users/me/devices/{device_id}`,
+    `POST /api/v1/users/me/devices/forget-remembered`, and for administrators
+    `GET /api/v1/tenants/{tenant_id}/users/{id}/devices` and
+    `DELETE …/users/{id}/devices/{device_id}`. Sessions show `device_id` (empty on
+    applications that do not track devices). GraphQL has the
+    same fields (`myDevices`, `userDevices`, `renameMyDevice`, `removeMyDevice`,
+    `forgetRememberedDevices`, `removeUserDevice`); gRPC adds them to `AccountService` and
+    a new `DeviceService`. Device tokens do not rotate; see `docs/security.md`.
+  - **For operators:** `PATCH /api/v1/tenants/{tenant_id}` takes `mfa_remember_days` (0 to
+    30; 0, the default, is off). Remembering needs `CHABI_MFA_KEY`. New migrations add the
+    `devices` table and new columns on `tenants` and `sessions` (on MongoDB, a `devices`
+    collection and new indexes). **Creating the index `idx_sessions_device` on a large
+    `sessions` table can make sign-ins wait on PostgreSQL** while it is built. The
+    migrations also add `track_devices` to `applications`. Cached tenants and applications
+    move to new cache kinds, so copies cached by older servers are not read. Disabling a
+    user also ends the trust of their remembered devices. New
+    audit events: `user.device.new`, `user.device.evicted`, `user.device.remembered`,
+    `user.mfa.skipped`, `user.devices.forgotten`, `user.device.renamed` and
+    `user.device.removed`. A user keeps at most 50 devices; a new one past that replaces
+    the least recently seen.
+- **More of OpenID Connect:** `at_hash`, `prompt` and `max_age`, through REST, GraphQL and
+  gRPC. ID tokens now contain `at_hash`, which ties them to their access token, and the
+  `jwt` package has `HalfHash` to check it. `prompt=none` always answers `login_required`
+  and `prompt=consent` answers `consent_required`, without checking the password. Chabi
+  keeps no browser session and has no consent step. `prompt=login`,
+  `prompt=select_account` and `max_age` are accepted, because every request signs the
+  user in again. RP-initiated logout and certification are still missing.
+- **OPAQUE sign-in (experimental, off by default, not independently reviewed).** With
+  OPAQUE (RFC 9807), the user's device proves that it knows the password, and the password
+  is never sent to Chabi, even at sign-up. It is served over REST only, and is off unless
+  `CHABI_OPAQUE_KEY` is set: until then its routes answer `404 not_found`. MFA follows the
+  proof exactly as it follows a password.
+  - **For apps:** new routes `POST /api/v1/auth/opaque/login/start` and `/login/finish`,
+    `/api/v1/auth/opaque/register/start` and `/register/finish` (sign-up),
+    `/api/v1/auth/opaque/reset/start` and `/reset/finish` (with a reset token), and
+    `/api/v1/users/me/opaque/start` and `/finish` (switch a signed-in user to OPAQUE).
+    `POST /api/v1/oauth/authorize` also accepts `opaque_login_id` and `ke3` in place of
+    `email` and `password`. Binary fields are base64url. The app needs an OPAQUE client
+    with Chabi's settings (see `docs/authentication.md`), and must check new passwords for
+    strength and breaches itself, because Chabi never sees them. A user with an OPAQUE
+    record cannot sign in with a password; setting a password another way (a reset or a
+    change) ends the record. Without a password to confirm, such a user changes their
+    password or MFA within 5 minutes of signing in. `reset/start` reads the reset token
+    without using it up, and answers `400 invalid_verification_token` for one that cannot
+    be used. The credential identifier is `tenant_id:user_id`, so it stays the same
+    through email changes and new registrations. Starting a reset or a switch counts
+    towards the account lock, as a sign-in start does, and a locked account answers
+    `423 account_locked` there. GraphQL and gRPC do not have these
+    operations yet.
+  - **For operators:** new migrations add the `opaque_records` and `opaque_logins` tables
+    (on MongoDB, an `opaque` field on user documents and an `opaque_logins` collection).
+    Every instance needs the same `CHABI_OPAQUE_KEY`, which **cannot be changed or lost
+    while anyone uses OPAQUE sign-in;** back it up apart from the database. Hourly
+    cleanup also deletes expired sign-ins in progress. See `docs/security.md` for its limits.
+- **Storage for single sign-on, which cannot be used yet.** Every database can now store
+  shared sign-ins, the links from sessions to them, and which application of a tenant
+  holds them. Nothing creates or accepts a shared sign-in yet, so Chabi behaves as before,
+  and API responses do not change.
+  - **For operators:** new migrations add the `sso_sessions` table (an `sso_sessions`
+    collection on MongoDB), and new columns on `tenants`, `applications` and `sessions`.
+    Older servers can keep running during the update. **Creating the index
+    `idx_sessions_sso` on a large `sessions` table can make sign-ins wait on
+    PostgreSQL** while it is built, so plan the update for a quiet time. Hourly cleanup
+    also deletes expired shared sign-ins that no session links to.
+- **The rules for single sign-on, which still cannot be used.** The service now has the
+  rules for starting, using, renewing and ending a shared sign-in, and for the tenant's
+  sign-in app and the applications allowed to use it. No REST, GraphQL or gRPC call
+  serves them yet, so API responses do not change. Single sign-on is not ready and makes
+  no OpenID certification claim.
+  - **For operators:** two new settings, `CHABI_SSO_TTL` (default `8h`, 1 minute to 720
+    hours) and `CHABI_SSO_IDLE_TTL` (default `1h`, at least 1 minute and not longer than
+    `CHABI_SSO_TTL`). A bad value stops Chabi at startup; setting only `CHABI_SSO_TTL`
+    below `1h` is one. See [configuration](Configuration#single-sign-on-not-ready).
+  - **For users:** a password reset or change, turning MFA on or off, and disabling a user
+    now also end that user's shared sign-ins. There are none until single sign-on can be
+    used, so nothing changes yet.
+- **Multi-factor authentication (MFA).** Users can add a second step to sign-in, using an
+  authenticator app (TOTP, RFC 6238) or single-use recovery codes. It needs the new
+  `CHABI_MFA_KEY`, and works with every database and through REST, GraphQL and gRPC. Chabi
+  opens no session, and issues no token or authorization code, until the second step
+  succeeds. It never falls back to only the password. Each code works once, even across
+  instances, and wrong codes have their own count, with longer and longer locks. An
+  administrator can turn it off for a user.
+  - **For apps:** when a user turns MFA on, `login` and `authorize` answer `mfa_required`
+    until the app sends their code. **Update your sign-in screens before you set
+    `CHABI_MFA_KEY`,** or those users cannot sign in. Nothing changes for other users.
+    `email` and `password` are now optional in GraphQL's `AuthorizeInput`, and gRPC has new
+    methods and fields. Existing requests still work. Legacy sign-in refuses users with MFA.
+  - **For operators:** there is a new table, `user_mfa` (not on MongoDB). Every instance
+    needs the same key, which **cannot be changed or lost while anyone uses MFA**. Update
+    every instance before you set it, because **older versions do not check MFA.** For the
+    same reason, do not go back to an older version while anyone uses MFA.
+  - **Not included:** tenants cannot require MFA, tokens have no `amr` claim, and there
+    are no passkeys. See `docs/security.md` for the other limits.
+- **A beginner's guide, [Chabi in pictures](Visual-Guide),** with 13
+  pictures that can be edited in draw.io. There are also editable draw.io copies of every
+  Mermaid diagram, and the flowcharts use the same colours as the pictures. Five
+  [interactive diagrams](https://github.com/rabbicse/chabi/blob/master/docs/design/archify/README.md), made with Archify, also come as
+  light and dark SVGs.
+- **The README now explains a design goal that is not built yet:** signing in without
+  sending the password, together with MFA. Two new pictures compare it with how sign-in
+  works today. This changes only the documentation.
+- **MongoDB** (`CHABI_DB_DRIVER=mongodb`) as a main database that several instances can
+  share, with or without Redis. It needs a replica set; standalone servers and sharded
+  clusters are refused. It passes the same storage tests as the other databases, and is
+  tested on 8.0 without TLS. Writes must reach most members, reads use the primary, and
+  the DSN cannot weaken either. Chabi does not start if one of its indexes has different
+  keys or options, which could allow duplicates or delete records. If the primary changes,
+  most requests wait for the new one instead of failing. **Some changes are not saved all
+  at once:** ending all of a user's sessions, or deleting a user or an application, can
+  stop partway and must be repeated to finish. See `docs/deployment.md` and `deploy/docker-compose.mongodb.yml`. The driver
+  is in its own module, so the core still has no dependencies.
+- **Redis (optional)**, with any database. `CHABI_REDIS_URL` and `CHABI_REDIS_SECRET`
+  turn on two features:
+  - **Cached lookups** of the calling application and its tenant, in `cache-aside` or
+    `write-through` mode (`CHABI_CACHE_MODE`). Users, sessions, roles, tokens and codes
+    are never cached. Copies are encrypted, and a finished change applies to every
+    instance at once while Redis is working.
+  - **Rate limits shared by all instances** (`CHABI_RATE_LIMIT_SHARED`).
+
+  Chabi keeps working if Redis fails. The rate limit stays on, and old copies are
+  ignored or removed, except in rare cases where one can be used until it expires. There
+  are new Redis metrics and `deploy/docker-compose.redis.yml`. Redis Cluster and Sentinel
+  are not supported. See `docs/deployment.md`. The Redis client is in its own module, so
+  the core still has no dependencies.
+- **MySQL** (`CHABI_DB_DRIVER=mysql`), version 8.0.17 or later, as a main database that
+  several instances can share. MariaDB is not supported. It passes the same storage tests
+  as the other databases, compares text exactly, enforces every foreign key, and retries
+  deadlocks. Chabi always sets the connection options it depends on, whatever the DSN
+  says. See `docs/deployment.md` and `deploy/docker-compose.mysql.yml`.
+- **Design documentation** (`docs/design/`): an end-to-end system design, a C4 model, a
+  high-level design and a low-level design, all with diagrams. The README is shorter and
+  links to them. Its step-by-step API guide is now `docs/walkthrough.md`. In that guide,
+  the GraphQL profile example now works after the sign-out step, and the administrator
+  role has its correct name, `chabi-admin`.
+- **Test levels and a smoke command.** `make test-unit`, `test-integration`,
+  `test-functional`, `test-e2e`, `test-browser` and `smoke` run each level of the tests
+  (`docs/testing.md`). A new Go module, `src/tests`, holds a smoke command and end-to-end
+  tests that start real server processes: the same journey over REST, GraphQL and gRPC, the
+  default rate limits, and two servers sharing one PostgreSQL schema. The smoke command
+  checks a running server read-only, or, in disposable mode and on a local throwaway server
+  only, also runs the journeys with an admin key from the environment. Browser tests
+  (Playwright, Chromium) drive the full-stack example. CI now requires the PostgreSQL,
+  PgBouncer and two-server tests to pass instead of skipping, runs the end-to-end and
+  browser tests, and smoke-tests the container image. The module is not published or
+  tagged. There is also a new test for ending a user's session as an administrator over
+  REST.
+- **Mobile examples:** native apps for Android (Kotlin, Jetpack Compose) and iOS (Swift,
+  SwiftUI), and a Flutter app for both. Each signs in through its own screens as a public
+  application with PKCE, keeps the refresh token in the platform's secure storage, and
+  never runs two refreshes at once. CI builds the apps and runs their sign-in tests
+  against a live Chabi.
+- **Full-stack example** (`examples/fullstack`): a Next.js (React) front end that is
+  also a backend for frontend, and a Go notes API, on Chabi. Tokens never reach the
+  browser: the Next.js server signs in with the client secret and keeps them in an
+  AES-256-GCM-sealed, httpOnly, SameSite cookie (`__Host-` and `Secure` over HTTPS). It
+  covers sign-up, sign-in, transparent refresh (with concurrent refreshes merged so
+  rotation's reuse detection does not sign users out), sign-out, session listing and
+  revocation, and permission-, role- and ownership-based authorization in the API,
+  with a per-request nonce CSP, Origin-checked forms and no open redirects.
+  `verify.py` runs 53 end-to-end checks; a new CI job runs them against a production
+  build.
+- **Getting started guide** (`docs/getting-started.md`): choosing an architecture,
+  running the full-stack example, following a request through it, building your own
+  app, and a go-live checklist.
+- **Security documentation**: a "security by design" summary of what Chabi's design
+  rules out and what it does not yet cover, a guide to securing browser applications
+  (XSS, token storage, CSRF, CSP, cookies), and release verification.
+- **Signed releases with an SBOM.** The release workflow attaches an SPDX SBOM,
+  creates Sigstore-signed build-provenance attestations for every archive and the
+  checksum file and SBOM attestations for the archives, signs the container image with
+  cosign (keyless), and stores provenance and SBOM attestations with the image.
+  Verify with `gh attestation verify` or `cosign verify` (see `docs/security.md`).
+- **`.env.example` templates** for the examples (`examples/.env.example`) and for both
+  apps of the full-stack example (`api/.env.example`, `web/.env.example`). The
+  full-stack apps now read `.env` from their own directories (`configure.sh` writes
+  `api/.env` and `web/.env`; it used to write `fullstack/.env` and `web/.env.local`).
+- **Conditional updates and idempotency keys. New, over REST, GraphQL and gRPC.** Tenants,
+  applications, users, roles, identity providers and the signed-in user's profile carry an
+  entity tag (`ETag` header, `etag` field). The seven updates (tenant, application, user,
+  role, role permissions, `PATCH /users/me`, set identity provider) take `If-Match` (REST
+  header, `ifMatch` in GraphQL, `if_match` in gRPC): a stale tag answers `412
+  precondition_failed`, and `*` matches any existing resource. Single-resource reads answer
+  `304` to a matching `If-None-Match` (REST only), and `If-None-Match: *` on setting an
+  identity provider means create only. The five creates (tenant, application, user,
+  permission, role) take an `Idempotency-Key` of 1 to 255 visible ASCII characters, kept for
+  24 hours per caller, tenant and operation: the same key and body replays the create
+  (`Idempotent-Replayed: true`, `replayed` in GraphQL and gRPC; a replayed application has no
+  `client_secret`), another body is `422 idempotency_key_reused`, and a key still in use is
+  `409 idempotency_key_in_use`. The status codes follow the IETF `Idempotency-Key` draft,
+  with no claim of conformance. New error codes: `precondition_failed`,
+  `precondition_not_supported`, `idempotency_key_reused`, `idempotency_key_in_use`. Under
+  `/api/v1/`, a route that does not take one of these headers refuses it with `400`. CORS
+  allows the three request headers and exposes `ETag` and `Idempotent-Replayed`. See
+  `docs/api.md`.
+- **A profile tag.** The tag of `GET` and `PATCH /api/v1/users/me` (GraphQL `Profile.etag`,
+  gRPC `GetMeResponse.etag`) covers the user and their live roles and permissions, so it
+  changes when a role is assigned or a role's permissions change, and it differs from the
+  tag of the same user in the administration API. A user's tag also changes at sign-in
+  (`last_login_at`).
+
+### Changed
+
+- **Building Chabi now needs Go 1.27 or newer.** Before, the core module needed Go 1.24 and
+  the other modules Go 1.26.
+
+- **Writes without a precondition can now answer `409 conflict`.** Every write that reads
+  a tenant, application, user, role or identity provider and then changes it is applied
+  only to the version it read: the updates of tenants, applications, users, roles and the
+  signed-in user's profile, setting a role's permissions (also when a role is created with
+  permissions), setting an identity provider, rotating an application's secret, changing
+  and resetting a password (OPAQUE sign-up, switch and reset included), and confirming an
+  email address. If other writes keep landing in between, it is tried up to 3 times in
+  total and then answers `409 conflict` (GraphQL `extensions.code`, gRPC reason
+  `conflict`). A password write also answers `409 conflict` if another request changed the
+  password in between, rather than overwrite it. Clients should retry a `409 conflict`.
+- **Identity provider list items carry their tag.** Each item of
+  `GET /api/v1/tenants/{tenant_id}/identity-providers` has an `etag` field, the tag its
+  `PUT` answers, so an administrator can list the providers and then `PUT` one with
+  `If-Match` (additive; GraphQL and gRPC list items already had it).
+- **`PATCH /api/v1/users/me` also returns `roles` and `permissions`**, like `GET` (additive).
+- **Setting a role's permissions changes the role's `updated_at`** (and so its tag).
+- **An application with no WebAuthn origins shows `"webauthn_origins": []`** on SQLite,
+  PostgreSQL, MySQL and MongoDB, where it could show `null` before. Its tag changes once
+  after the upgrade, so an `If-Match` with a tag read before the upgrade answers `412`;
+  read the application again for the new tag.
+- **Breaking: access tokens are signed with RS512 by default.** They were always RS256.
+  `CHABI_ACCESS_TOKEN_ALG` chooses RS256, RS384 or RS512. Services that accept only
+  RS256, including Go services on the 0.2.0 `guard` or `jwt` package, refuse the new
+  tokens. Set it to `RS256` before upgrading, then follow "Changing the signing
+  algorithm" in `docs/deployment.md`. ID tokens stay on RS256, which OpenID Connect
+  requires; `CHABI_ID_TOKEN_ALG` changes them, and the discovery document lists the
+  algorithm in use. The JWKS now lists each key once per algorithm: RS256 keeps the
+  key's plain ID, so existing tokens keep working, and the others add `-rs384` or
+  `-rs512`. A key ID is refused with any algorithm but its own. The example
+  applications accept only `CHABI_ACCESS_TOKEN_ALG` (RS512 by default).
+- **Breaking (Go API):** `jwt.KeyFunc` also receives the token's algorithm. A
+  `jwt.Signer` with no `Algorithm`, and `jwt.PublicJWK`, use RS512. New:
+  `jwt.Algorithm`, `jwt.Signer.Algorithm`, `jwt.Validation.Algorithms` and
+  `guard.Config.Algorithms`. By default `guard` accepts all three algorithms, each only
+  with a key published for it.
+- **Breaking: Keyora is now CHABI (চাবি)**, Bangla for "key". Everything that carried
+  the name was renamed: the binary and CLI (`chabi`), the container image
+  (`ghcr.io/rabbicse/chabi`), the repository and Go module
+  (`github.com/rabbicse/chabi/src`), the gRPC package (`chabi.v1`, Go package
+  `chabipb`) and error domain, the Gin adapter package (`chabigin`), Prometheus
+  metrics (`chabi_*`), the `WWW-Authenticate` realm, Compose services and volumes,
+  and the prefixes of new opaque tokens (`chr_`, `chs_`, `chc_`, `chv_`, `chp_`;
+  existing tokens and client secrets keep working). Upgrades are designed to need
+  no immediate action:
+  - **Settings are `CHABI_*`.** `KEYORA_*` names are still read when the `CHABI_`
+    name is not set, and logged as a warning at startup.
+  - **Migration `0004_rename_admin_to_chabi`** renames the built-in `keyora:admin`
+    permission and `keyora-admin` role to `chabi:admin` and `chabi-admin`. Tenant-made
+    permissions starting with `chabi:` and roles named `chabi-admin` are renamed to
+    `custom-…` first, so none of them can turn into the administrator permission.
+    `keyora:` stays reserved alongside `chabi:`.
+  - **SQLite:** when the DSN names `chabi.db` (the new default) and only a
+    `keyora.db` exists next to it, that file is used, with a warning.
+
+  A new brand identity (logo, colours, typography, voice; `docs/brand.md`) and a
+  step-by-step upgrade guide (`docs/migrating-from-keyora.md`) come with it.
+- **Breaking: the Go code moved to `src/`.** The core module path is now
+  `github.com/rabbicse/chabi/src`, so imports become
+  `github.com/rabbicse/chabi/src/guard`, `…/src/jwt`, `…/src/adapters/gin`,
+  `…/src/transport/graphql` and `…/src/transport/grpc`. Module tags gain
+  the directory prefix (`src/v0.3.0`, `src/cmd/chabi/v0.3.0`, …); the plain `v0.3.0`
+  tag still names the release. Build from the repository root with
+  `make -C src build` (the binary is `src/bin/chabi`); `docker build src` builds the
+  image. The gRPC `go_package` changed accordingly and the generated code was
+  regenerated. The repository root keeps the docs, examples, Compose files and
+  `.env.example`.
+
+- The full-stack example's web app is redesigned, and its README shows screenshots.
+
+### Fixed
+
+- **`guard` no longer checks tokens one at a time when Chabi hangs.** It used to fetch
+  public keys while holding a lock, so if the keys endpoint accepted connections but never
+  answered, each request waited its turn for the full timeout. Requests now share one
+  fetch, which runs without the lock. Tokens whose keys are cached and fresh never wait.
+  If the cached keys are old, checks wait up to 1 second from the start of the fetch, then
+  use the old key. After a failed fetch, `guard` waits 30 seconds before trying again
+  (unless it has no keys yet). One cancelled request no longer stops the fetch for the
+  others, and every fetch has a time limit.
+
+### Removed
+
+- The Rust (axum) and plain PHP examples. Laravel remains the PHP example.
+
+### Security
+
+- **Changing a password is now rate limited and uses the account lock,** in REST, GraphQL
+  and gRPC. Before, someone with a stolen access token could keep guessing the user's
+  current password. Wrong guesses now count towards the same lock as at sign-in, and are
+  audited. Apps can now get `423 account_locked` and `429 rate_limited` when a user
+  changes their password, or the same errors in GraphQL and gRPC.
+- **Common and breached passwords are refused.** About 46,000 passwords of 8 or more
+  characters from the NCSC list of the 100,000 most seen in breaches are compiled in
+  and checked locally (NIST SP 800-63B); so are the part of the email address before
+  the `@` and a single repeated character. Applies to registration, password change,
+  password reset and users created by administrators.
+- **Registration no longer reveals who has an account** when
+  `CHABI_REQUIRE_EMAIL_VERIFICATION=true`: a taken address gets the same `201`
+  response as a new one (with a placeholder user that is not stored), and its owner
+  receives an email, or a fresh verification email if the account is unverified. The
+  attempt is audited as `user.register.duplicate`. Without required verification the
+  behaviour is unchanged (`409 email_taken`).
+- **Signing keys can be encrypted at rest** with `CHABI_KEYS_ENCRYPTION_KEY`
+  (AES-256-GCM, PBKDF2-HMAC-SHA256 key derivation, per-file salt, `kid` bound as
+  additional data). Existing plaintext keys are encrypted in place at the next start,
+  `chabi keygen` writes encrypted keys, and Chabi refuses to start if encrypted keys
+  are found without the secret. Without it, Chabi now warns at startup.
+
+## [0.2.0] - 2026-11-28
+
+### Changed
+
+- **Breaking: Keyora is API only.** The hosted sign-in page is gone: Keyora serves no
+  HTML, sets no cookies and never redirects a browser. `GET /api/v1/oauth/authorize`
+  is removed (it answers `405`). `POST /api/v1/oauth/authorize` now takes a JSON body —
+  the authorization request with its PKCE challenge plus the user's email and
+  password — and returns the authorization code as JSON (`code`, `state`,
+  `redirect_uri`, `redirect_to`, `expires_in`, `iss`). Codes are redeemed at the token
+  endpoint exactly as before. Applications collect credentials in their own interface.
+  OAuth client libraries that start the flow with a browser redirect no longer work
+  against Keyora; the token, discovery and JWKS endpoints are unchanged.
+- The `golang/pkce` example is now a command-line public client that runs the flow
+  through the API, instead of a web app with a sign-in page.
+
+### Added
+
+- **GraphQL API** at `POST /graphql` (module `transport/graphql`): the same accounts,
+  tenants, applications, users, roles, sessions, audit and OAuth token operations as
+  REST, with the same credentials and the same error codes in `extensions.code`.
+  `KEYORA_GRAPHQL_ENABLED` (default `true`) and `KEYORA_GRAPHQL_INTROSPECTION`
+  (default `true`). See [docs/graphql.md](GraphQL).
+- **gRPC API** (module `transport/grpc`): 48 RPCs in nine services generated from
+  `keyora.proto`, plus the standard health service and optional reflection. Errors
+  carry the REST error code as `ErrorInfo.reason`. Off unless `KEYORA_GRPC_ADDR` is set
+  (`:9090` in the container image); `KEYORA_GRPC_REFLECTION` (default `true`). See
+  [docs/grpc.md](gRPC).
+- The container image, Compose files, nginx and Caddy examples expose and proxy gRPC on
+  port 9090. CI tests both transport modules.
+- `internal/access`: one place that decides who is calling (bearer token or admin key,
+  application credentials, tenant boundary, credential rate limit), used by every
+  transport.
+- An end-to-end test that boots the server with all three transports and uses one
+  token across REST, GraphQL and gRPC.
+
+### Fixed
+
+- With `KEYORA_TRUSTED_PROXIES`, a request carrying several `X-Forwarded-For` header
+  lines had its client address taken from the first line; it is now taken from the
+  last line, the one the trusted proxy appended.
+- A change to an application's allowed origins took up to 30 seconds to reach CORS
+  checks; it now applies to the next request on the instance that made the change
+  (other instances still pick it up within 30 seconds).
+- The token endpoint reports every unusable code or refresh token as `invalid_grant`,
+  in REST, GraphQL and gRPC alike.
+
+- The Spring Boot example said Keyora serves no OpenID Connect discovery document; it
+  does. The example still configures the JWKS URL directly, now with the actual reason.
+
+## [0.1.0] - 2026-11-24
+
+First version of Keyora, developed from the
+[auth-tutorial](https://github.com/rabbicse/go-projects/tree/main/projects/auth-tutorial)
+code. See [docs/assessment.md](Assessment) for what was kept and replaced.
+
+### Added
+
+- **Identity:** registration, login, profile, password change, email verification,
+  password reset, account disable, brute-force lockout and unlock.
+- **Tokens and sessions:** RS256 access tokens, JWKS endpoint, rotating opaque refresh
+  tokens stored as hashes, refresh-token reuse detection, per-device sessions with
+  listing and revocation, logout, signing-key rotation, live token introspection.
+- **OAuth 2.0:** authorization code flow with mandatory PKCE (S256 only) and a hosted
+  sign-in page; refresh-token and client-credentials grants; authorization server
+  metadata (RFC 8414); `iss` in authorization responses (RFC 9207).
+- **OpenID Connect** on the authorization code flow: ID tokens with `nonce`, the
+  `openid`, `email` and `profile` scopes, a userinfo endpoint and a discovery document.
+  ID tokens are marked `token_use: id` and refused as access tokens.
+- **Tutorial compatibility mode** (`KEYORA_LEGACY_TUTORIAL_API`, off by default): the
+  original auth-tutorial endpoints and challenge-response login, for migration, with a
+  step-by-step migration guide.
+- **Authorization:** roles and permissions per tenant, carried in access tokens;
+  tenant administrators via the `keyora:admin` permission.
+- **Multi-tenancy:** tenants, multiple confidential and public applications per tenant
+  with their own credentials, allowed origins, redirect URIs and token lifetimes.
+- **REST API** under `/api/v1` with a consistent envelope, structured error codes,
+  pagination, filtering and request IDs; an OpenAPI 3 description served by the server.
+- **Storage adapters:** in-memory, SQLite, and PostgreSQL — directly or through
+  PgBouncer in transaction-pooling mode (`KEYORA_DB_PGBOUNCER`) — sharing one
+  conformance suite, with embedded forward-only migrations.
+- **Security:** PBKDF2-HMAC-SHA256 password hashing with transparent work-factor
+  upgrade, per-IP rate limiting, CORS, security headers, strict request validation,
+  audit trail.
+- **Operations:** structured logging, liveness and readiness probes, Prometheus
+  metrics, graceful shutdown, `serve` / `migrate` / `keygen` / `healthcheck` commands,
+  a distroless non-root container image, Compose files, nginx and Caddy examples.
+- **Go SDK:** the dependency-free `jwt` and `guard` packages, and a Gin adapter in its
+  own module.
+- **Examples** for Go (net/http, Gin, PKCE browser sign-in), TypeScript (Express, plain
+  script), Python (FastAPI, Flask), Java (Spring Boot, plain Java), .NET (ASP.NET
+  Core), PHP (plain PHP, Laravel), Rust (axum) and Ruby (Sinatra), with a shared
+  verification script. Every example refuses ID tokens as API credentials.
+- **Container image** published to `ghcr.io/rabbicse/keyora` for linux/amd64 and
+  linux/arm64 on each release tag (and to Docker Hub when credentials are configured).
+
+### Changed (relative to the tutorial)
+
+- **Breaking:** the default login is password verification over TLS with server-side
+  hashing. The tutorial's challenge–response login, whose stored verifier is
+  password-equivalent, is available only in the opt-in compatibility mode.
+- **Breaking:** Keyora's own endpoint paths and payloads are new, versioned and
+  enveloped. The tutorial's paths are served in compatibility mode.
+- **Breaking:** the authorization code flow now requires PKCE and a registered,
+  exactly matching redirect URI.
+- The server no longer depends on Gin or any JWT library; the core module has no
+  third-party dependencies.
+
+[Unreleased]: https://github.com/rabbicse/chabi/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/rabbicse/chabi/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/rabbicse/chabi/releases/tag/v0.1.0

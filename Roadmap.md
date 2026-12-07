@@ -1,0 +1,79 @@
+<!-- Generated from docs/roadmap.md at rabbicse/chabi@d01d997. Edit the file in the repository, not this page. -->
+
+# Roadmap
+
+What Chabi does not do yet, roughly in order of priority. Nothing here is promised
+for a date. Items move to the [changelog](Changelog) when they ship.
+
+## Next
+
+- **More of OpenID Connect.** The core is in place (ID tokens, `nonce`, `at_hash`,
+  `prompt`, `max_age`, userinfo, discovery). Still missing: RP-initiated logout, which
+  will be reconsidered with single sign-on, and formal OpenID certification. Until then,
+  apps use [the existing sign-out call](Authentication#sign-out). `prompt=none` and
+  `prompt=consent` always fail until single sign-on and consent, below, are built.
+- **Single sign-on.** Signing in to a second application in the same tenant without
+  asking for the password again, with single logout. Chabi is API only, so this is an
+  API feature: the authorization request accepts proof of an existing session.
+  **Its storage and its rules are built and tested, but single sign-on cannot be used
+  yet:** no REST, GraphQL or gRPC call serves it, and it is documented as not ready until
+  its last stage (full tests, guides and an independent security review) is done. The
+  rules (stage 2) cover starting, using, renewing and ending a shared sign-in, the
+  settings, and the security changes that end it. The APIs are stage 3, examples stage 4.
+- **Consent as an API**, for when applications are not all first-party: the sign-in
+  screen asks, Chabi records the answer.
+- **More for multi-factor authentication (MFA).** TOTP and recovery codes are
+  [in place](Authentication#multi-factor-authentication). Still missing: tenants that
+  require MFA, `amr` claims that tell your APIs how a user signed in, and a way to change
+  `CHABI_MFA_KEY`. [Remembering a device](Authentication#remembering-a-device-for-mfa)
+  for a tenant's chosen number of days is in place.
+- **More for known devices.** [Known devices](Authentication#known-devices) and the
+  new-device email are in place. Still missing: binding a device token to the device's
+  hardware (for example with a key the device holds), so a copied token stops working,
+  and expiring devices that have not been seen for a long time.
+- **Passwordless passkeys** (signing in with a passkey alone, no password). Security keys
+  as a second factor are [in place](Authentication#security-keys-webauthn) (new, not
+  independently reviewed). Still missing: signing in with no password, tenants that require
+  keys, an `amr` claim, a minimum RSA key size and a way to ask for or check attestation.
+- **Sender-constrained tokens** (DPoP, RFC 9449), so a copied access token is useless
+  without the client's key.
+
+## After that
+
+- **Signing in without sending the password: the rest of OPAQUE sign-in.** Stage 1 is
+  built: the server and its REST routes, with MFA after the proof. It is
+  [experimental, off by default and not independently reviewed](Authentication#opaque-sign-in-experimental).
+  Not built yet: a TypeScript client (stage 2); a Rust core with Kotlin, Swift and Dart
+  bindings, and mobile examples that use it (stage 3); and the same operations over
+  GraphQL and gRPC (stage 4). The design needs an independent review before anyone relies
+  on it. See [the goal and its limits](Home#our-goal-your-password-stays-on-your-device).
+- **Generic OpenID Connect identity providers.** Google and GitHub are
+  [done](Authentication#sign-in-with-google-or-github) (new, not independently
+  reviewed). Next: any OpenID Connect provider that a tenant names, with discovery,
+  configured per tenant. Today the providers' endpoints are fixed in the code. Also missing:
+  an independent review, and a tenant setting that requires a provider.
+- **Memory-hard password hashing** (Argon2id) as an opt-in, via a build that accepts
+  the dependency.
+- **Scopes and permissions for machine clients**, so client-credentials tokens can
+  carry authority of their own.
+- **Token revocation endpoint** (RFC 7009) and RFC 7662-format introspection alongside
+  the current enveloped one.
+- **Per-tenant policies**: password rules, lockout thresholds, signing keys, issuers.
+- **Webhooks and audit export** for SIEM integration.
+- **An admin console** (web UI) over the management API.
+- **Published SDKs** for languages other than Go; today the other languages are served
+  by documented examples.
+
+## Process and assurance
+
+- An independent security review before 1.0.
+- Load testing with published numbers.
+
+## Explicitly not planned
+
+- **The OAuth implicit flow and the resource-owner password grant.** Both are removed
+  from OAuth 2.1 for good reasons.
+- **PKCE `plain`.** Only `S256`.
+- **Symmetric (HMAC) token signing.** Verifiers should never hold a key that can mint
+  tokens.
+- **Third-party dependencies in the core module.**

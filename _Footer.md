@@ -1,0 +1,1 @@
+These pages are built from the `docs/` folder on [master](https://github.com/rabbicse/chabi/tree/d01d997ae5ec04e78bf5cf8eb655b74abdf59b33) (d01d997). To change a page, edit the file in the [repository](https://github.com/rabbicse/chabi).
